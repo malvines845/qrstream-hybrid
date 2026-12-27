@@ -1,6 +1,7 @@
 package com.qrstream.hybrid.ui
 
 import android.text.format.Formatter
+import com.qrstream.hybrid.R
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
@@ -36,6 +37,13 @@ fun SendScreen(viewModel: SendViewModel = viewModel()) {
         if (uris.isNotEmpty()) viewModel.add(uris)
     }
 
+    val session by viewModel.session.collectAsState()
+    val current = session
+    if (current != null) {
+        PairingQr(current, onCancel = viewModel::clearSession)
+        return
+    }
+
     Column(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.weight(1f)) {
             if (files.isEmpty()) {
@@ -54,7 +62,7 @@ fun SendScreen(viewModel: SendViewModel = viewModel()) {
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
-                    TextButton(onClick = { viewModel.remove(file) }) { Text("Remove") }
+                    TextButton(onClick = { viewModel.remove(file) }) { ButtonLabel(R.drawable.ic_close, "Remove") }
                 }
                 HorizontalDivider()
             }
@@ -68,10 +76,9 @@ fun SendScreen(viewModel: SendViewModel = viewModel()) {
         OutlinedButton(
             onClick = { picker.launch(arrayOf("*/*")) },
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Select files") }
-        Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
-            Text("Generate pairing QR")
+        ) { ButtonLabel(R.drawable.ic_folder, "Select files") }
+        Button(onClick = viewModel::createSession, enabled = files.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
+            ButtonLabel(R.drawable.ic_qr, "Generate pairing QR")
         }
-        Text("QR pairing is not built yet.", style = MaterialTheme.typography.bodySmall)
     }
 }

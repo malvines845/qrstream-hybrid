@@ -1,5 +1,6 @@
 package com.qrstream.hybrid.ui
 
+import com.qrstream.hybrid.R
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
@@ -48,7 +49,7 @@ fun AppRoot() {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp)) {
                 if (screen != Screen.Home) {
-                    TextButton(onClick = { screen = Screen.Home }) { Text("Back") }
+                    TextButton(onClick = { screen = Screen.Home }) { ButtonLabel(R.drawable.ic_back, "Back") }
                 }
                 Text(screen.title, style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(24.dp))
@@ -68,27 +69,17 @@ fun AppRoot() {
 private fun HomeScreen(onOpen: (Screen) -> Unit) {
     val wide = Modifier.fillMaxWidth()
     Button(onClick = { onOpen(Screen.Send) }, modifier = wide.height(72.dp)) {
-        Text(Screen.Send.title)
+        ButtonLabel(R.drawable.ic_send, Screen.Send.title)
     }
     Spacer(Modifier.height(12.dp))
     OutlinedButton(onClick = { onOpen(Screen.Receive) }, modifier = wide.height(72.dp)) {
-        Text(Screen.Receive.title)
+        ButtonLabel(R.drawable.ic_receive, Screen.Receive.title)
     }
     Spacer(Modifier.height(24.dp))
     TextButton(onClick = { onOpen(Screen.History) }, modifier = wide) {
-        Text(Screen.History.title)
+        ButtonLabel(R.drawable.ic_history, Screen.History.title)
     }
     TextButton(onClick = { onOpen(Screen.Settings) }, modifier = wide) {
-        Text(Screen.Settings.title)
+        ButtonLabel(R.drawable.ic_settings, Screen.Settings.title)
     }
-}
-
-@Composable
-private fun ReceiveScreen() {
-    Text("Scan the QR code shown on the sender's phone.")
-    Spacer(Modifier.height(16.dp))
-    Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
-        Text("Scan QR")
-    }
-    Text("QR scanning is not built yet.", style = MaterialTheme.typography.bodySmall)
 }

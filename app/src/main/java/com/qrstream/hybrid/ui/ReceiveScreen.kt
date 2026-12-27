@@ -1,0 +1,80 @@
+package com.qrstream.hybrid.ui
+
+import android.text.format.Formatter
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.google.zxing.client.android.Intents
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.qrstream.hybrid.R
+import com.qrstream.hybrid.pairing.PairingPayload
+
+@Composable
+fun ReceiveScreen() {
+    val context = LocalContext.current
+    var scanned by rememberSaveable { mutableStateOf<String?>(null) }
+    var cameraDenied by rememberSaveable { mutableStateOf(false) }
+    val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
+        cameraDenied =
+            result.originalIntent?.hasExtra(Intents.Scan.MISSING_CAMERA_PERMISSION) == true
+        result.contents?.let { scanned = it }
+    }
+    val offer = scanned?.let { PairingPayload.parse(it) }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        if (offer != null) {
+            val total = offer.totalBytes?.let { Formatter.formatFileSize(context, it) }
+            Text("Sender: ${offer.senderName}")
+            Text("Files: ${offer.fileCount}")
+            Text("Total size: ${total ?: "Unknown"}")
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
+                ButtonLabel(R.drawable.ic_receive, "Accept")
+            }
+            Text("Connecting is not built yet.", style = MaterialTheme.typography.bodySmall)
+        } else if (scanned != null) {
+            Text(
+                "This is not a valid QRStream code, or the app versions differ.",
+                color = MaterialTheme.colorScheme.error,
+            )
+        } else {
+            Text("Scan the QR code shown on the sender's phone.")
+        }
+        if (cameraDenied) {
+            Text(
+                "Allow camera access in Android settings to scan.",
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = {
+                scanner.launch(
+                    ScanOptions()
+                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setPrompt("Scan the sender's QR code")
+                        .setBeepEnabled(false)
+                        .setOrientationLocked(false)
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { ButtonLabel(R.drawable.ic_qr, "Scan QR") }
+    }
+}
