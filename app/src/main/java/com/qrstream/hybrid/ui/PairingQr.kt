@@ -32,7 +32,8 @@ fun PairingQr(session: PairingPayload, onCancel: () -> Unit) {
             filterQuality = FilterQuality.None,
         )
         Spacer(Modifier.height(16.dp))
-        Text("Let the receiver scan this code. Connecting is not built yet.")
+        Text("Let the receiver scan this code.")
+        ConnectionStatus(session, host = true)
         Spacer(Modifier.height(16.dp))
         OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
             ButtonLabel(R.drawable.ic_close, "Cancel")

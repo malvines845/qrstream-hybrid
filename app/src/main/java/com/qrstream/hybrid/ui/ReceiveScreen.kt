@@ -31,10 +31,14 @@ fun ReceiveScreen() {
     val context = LocalContext.current
     var scanned by rememberSaveable { mutableStateOf<String?>(null) }
     var cameraDenied by rememberSaveable { mutableStateOf(false) }
+    var accepted by rememberSaveable { mutableStateOf(false) }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         cameraDenied =
             result.originalIntent?.hasExtra(Intents.Scan.MISSING_CAMERA_PERMISSION) == true
-        result.contents?.let { scanned = it }
+        result.contents?.let {
+            scanned = it
+            accepted = false
+        }
     }
     val offer = scanned?.let { PairingPayload.parse(it) }
 
@@ -45,10 +49,13 @@ fun ReceiveScreen() {
             Text("Files: ${offer.fileCount}")
             Text("Total size: ${total ?: "Unknown"}")
             Spacer(Modifier.height(16.dp))
-            Button(onClick = {}, enabled = false, modifier = Modifier.fillMaxWidth()) {
-                ButtonLabel(R.drawable.ic_receive, "Accept")
+            if (accepted) {
+                ConnectionStatus(offer, host = false)
+            } else {
+                Button(onClick = { accepted = true }, modifier = Modifier.fillMaxWidth()) {
+                    ButtonLabel(R.drawable.ic_receive, "Accept")
+                }
             }
-            Text("Connecting is not built yet.", style = MaterialTheme.typography.bodySmall)
         } else if (scanned != null) {
             Text(
                 "This is not a valid QRStream code, or the app versions differ.",
