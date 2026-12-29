@@ -5,8 +5,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
-import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import androidx.annotation.RequiresApi
@@ -14,6 +14,8 @@ import com.qrstream.hybrid.pairing.PairingPayload
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.coroutines.resume
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -22,6 +24,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** The receiver lost a verified sender, so it has to scan again. */
+class SenderGoneException : Exception("Sender disconnected")
 
 /** One instance serves one attempt. The sender owns the group described by the QR session. */
 @RequiresApi(29)
@@ -33,6 +38,7 @@ class WifiDirect(private val app: Context) {
         ?: error("Could not start Wi-Fi Direct")
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private var enabled = true
+    private val wifi = app.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -86,13 +92,17 @@ class WifiDirect(private val app: Context) {
         try {
             server.listen()
             coroutineScope {
-                var connected = false
                 onStatus("Waiting for the receiver…")
                 launch {
+                    var peer: Job? = null
                     while (true) {
-                        if (acceptReceiver(server, session)) {
-                            connected = true
+                        val socket = acceptReceiver(server, session) ?: continue
+                        // Newest verified connection wins, so a dropped receiver can come back.
+                        peer?.cancel()
+                        peer = launch(start = CoroutineStart.UNDISPATCHED) {
                             onStatus("Connected. Receiver verified.")
+                            keepAlive(socket)
+                            onStatus("Receiver disconnected. Waiting…")
                         }
                     }
                 }
@@ -100,13 +110,6 @@ class WifiDirect(private val app: Context) {
                     awaitChange()
                     check(enabled) { "Wi-Fi Direct was turned off" }
                     check(isOwner()) { "The group was removed" }
-                    if (connected && groupInfo()?.clientList?.isEmpty() == true) {
-                        delay(1500)
-                        if (groupInfo()?.clientList?.isEmpty() == true) {
-                            connected = false
-                            onStatus("Receiver disconnected. Waiting…")
-                        }
-                    }
                 }
             }
         } finally {
@@ -125,16 +128,23 @@ class WifiDirect(private val app: Context) {
             if (address != null) break
             leaveGroup()
         }
-        joinHandshake(checkNotNull(address) { "Sender not found$reason" }, session)
-        onStatus("Connected to the sender.")
-        while (true) {
-            awaitChange()
-            check(enabled) { "Wi-Fi Direct was turned off" }
-            val info = connectionInfo()
-            check(info != null && info.groupFormed && !info.isGroupOwner) {
-                "Disconnected from the sender"
+        val socket = joinHandshake(checkNotNull(address) { "Sender not found$reason" }, session)
+        socket.use {
+            onStatus("Connected to the sender.")
+            coroutineScope {
+                var beating = true
+                val heartbeat = launch(start = CoroutineStart.UNDISPATCHED) {
+                    keepAlive(socket)
+                    beating = false
+                    changes.trySend(Unit)
+                }
+                while (beating && enabled && isClient()) awaitChange()
+                heartbeat.cancel()
             }
         }
+        delay(1000) // Lets a Wi-Fi-off broadcast arrive before blaming the sender.
+        check(enabled && wifi.isWifiEnabled) { "Wi-Fi Direct was turned off" }
+        throw SenderGoneException()
     }
 
     private suspend fun awaitOwnerAddress(): InetAddress? = withTimeoutOrNull(15_000) {
@@ -168,12 +178,13 @@ class WifiDirect(private val app: Context) {
         return info != null && info.groupFormed && info.isGroupOwner
     }
 
-    private suspend fun connectionInfo(): WifiP2pInfo? = suspendCancellableCoroutine { cont ->
-        manager.requestConnectionInfo(channel) { cont.resume(it) }
+    private suspend fun isClient(): Boolean {
+        val info = connectionInfo()
+        return info != null && info.groupFormed && !info.isGroupOwner
     }
 
-    private suspend fun groupInfo(): WifiP2pGroup? = suspendCancellableCoroutine { cont ->
-        manager.requestGroupInfo(channel) { cont.resume(it) }
+    private suspend fun connectionInfo(): WifiP2pInfo? = suspendCancellableCoroutine { cont ->
+        manager.requestConnectionInfo(channel) { cont.resume(it) }
     }
 
     /** Returns null on success, otherwise the framework's failure code. */

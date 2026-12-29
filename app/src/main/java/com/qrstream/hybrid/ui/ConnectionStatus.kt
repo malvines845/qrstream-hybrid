@@ -44,23 +44,31 @@ fun ConnectionStatus(
             Manifest.permission.ACCESS_COARSE_LOCATION,
         )
     }
+    // Notifications are asked for too, but connecting never depends on that answer.
+    val wanted = if (Build.VERSION.SDK_INT >= 33) {
+        needed + Manifest.permission.POST_NOTIFICATIONS
+    } else {
+        needed
+    }
     fun allGranted() = needed.all {
         context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
     }
     var granted by remember { mutableStateOf(allGranted()) }
     var asked by rememberSaveable { mutableStateOf(false) }
-    val status by viewModel.status.collectAsState()
+    val state by viewModel.state.collectAsState()
     val ask = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted = allGranted() }
 
     LaunchedEffect(session, host, granted) {
-        if (granted) {
-            viewModel.start(session, host)
-        } else if (!asked) {
-            asked = true
-            ask.launch(needed)
+        val missing = wanted.any {
+            context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
+        if (missing && !asked) {
+            asked = true
+            ask.launch(wanted)
+        }
+        if (granted) viewModel.start(session, host)
     }
     DisposableEffect(session, host) {
         onDispose {
@@ -68,9 +76,11 @@ fun ConnectionStatus(
         }
     }
 
-    Text(if (granted) status else "Permission is needed to connect.")
-    OutlinedButton(
-        onClick = { if (granted) viewModel.retry() else ask.launch(needed) },
-        modifier = Modifier.fillMaxWidth(),
-    ) { ButtonLabel(R.drawable.ic_history, "Retry") }
+    Text(if (granted) state.status else "Permission is needed to connect.")
+    if (!state.senderGone) {
+        OutlinedButton(
+            onClick = { if (granted) viewModel.retry() else ask.launch(wanted) },
+            modifier = Modifier.fillMaxWidth(),
+        ) { ButtonLabel(R.drawable.ic_history, "Retry") }
+    }
 }
