@@ -1,9 +1,13 @@
 package com.qrstream.hybrid.ui
 
 import android.Manifest
-import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,6 +24,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qrstream.hybrid.R
 import com.qrstream.hybrid.pairing.PairingPayload
@@ -35,7 +40,7 @@ fun ConnectionStatus(
         return
     }
     val context = LocalContext.current
-    val activity = context as? Activity
+    val activity = context as? ComponentActivity
     val needed = if (Build.VERSION.SDK_INT >= 33) {
         arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
     } else {
@@ -60,6 +65,14 @@ fun ConnectionStatus(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted = allGranted() }
 
+    val power = context.getSystemService(PowerManager::class.java)
+    var exempt by remember {
+        mutableStateOf(power.isIgnoringBatteryOptimizations(context.packageName))
+    }
+    val askBattery = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { exempt = power.isIgnoringBatteryOptimizations(context.packageName) }
+
     LaunchedEffect(session, host, granted) {
         val missing = wanted.any {
             context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
@@ -72,7 +85,10 @@ fun ConnectionStatus(
     }
     DisposableEffect(session, host) {
         onDispose {
-            if (activity?.isChangingConfigurations != true) viewModel.stop()
+            // Only a person leaving this screen ends the session. When the system destroys or
+            // rotates the activity it is no longer started, and the service carries on.
+            val started = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED)
+            if (started == true) viewModel.stop()
         }
     }
 
@@ -82,5 +98,19 @@ fun ConnectionStatus(
             onClick = { if (granted) viewModel.retry() else ask.launch(wanted) },
             modifier = Modifier.fillMaxWidth(),
         ) { ButtonLabel(R.drawable.ic_history, "Retry") }
+    }
+    // Termux asks for this too. A button keeps it apart from the permission dialogs.
+    if (!exempt) {
+        OutlinedButton(
+            onClick = {
+                askBattery.launch(
+                    Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:${context.packageName}"),
+                    )
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) { ButtonLabel(R.drawable.ic_settings, "Allow background activity") }
     }
 }

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.qrstream.hybrid.connection.ConnectionService
 import com.qrstream.hybrid.pairing.PairingPayload
 import com.qrstream.hybrid.transfer.SelectedFile
 import com.qrstream.hybrid.transfer.readSelectedFile
@@ -20,7 +21,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     private val _failedCount = MutableStateFlow(0)
     val failedCount = _failedCount.asStateFlow()
 
-    private val _session = MutableStateFlow<PairingPayload?>(null)
+    private val _session = MutableStateFlow(ConnectionService.hostSession)
     val session = _session.asStateFlow()
 
     fun createSession() {

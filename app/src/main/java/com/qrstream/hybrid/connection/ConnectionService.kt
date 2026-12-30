@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.annotation.RequiresApi
@@ -43,7 +44,9 @@ data class ConnectionState(
 @RequiresApi(29)
 class ConnectionService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
+    @Suppress("DEPRECATION") // Termux holds this mode. Android 14+ usually weakens it.
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -51,6 +54,9 @@ class ConnectionService : Service() {
         )
         wakeLock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "qrstream:connection")
+            .apply { setReferenceCounted(false) }
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "qrstream:connection")
             .apply { setReferenceCounted(false) }
     }
 
@@ -67,6 +73,7 @@ class ConnectionService : Service() {
             stopSelf(startId) // The screen was left before this call arrived.
         } else {
             wakeLock?.acquire(WAKE_LOCK_LIMIT_MS)
+            wifiLock?.acquire()
             attempt(current.first, current.second, startId)
         }
         return START_NOT_STICKY
@@ -80,6 +87,7 @@ class ConnectionService : Service() {
     override fun onDestroy() {
         job?.cancel()
         wakeLock?.let { if (it.isHeld) it.release() }
+        wifiLock?.let { if (it.isHeld) it.release() }
         super.onDestroy()
     }
 
@@ -135,6 +143,10 @@ class ConnectionService : Service() {
 
         private val _state = MutableStateFlow(ConnectionState())
         val state = _state.asStateFlow()
+
+        /** The session being hosted, so a recreated screen can show its QR again. */
+        val hostSession: PairingPayload?
+            get() = target?.takeIf { it.second }?.first
 
         /** Does nothing if this session was already requested, for example after rotation. */
         fun start(context: Context, session: PairingPayload, host: Boolean) {
