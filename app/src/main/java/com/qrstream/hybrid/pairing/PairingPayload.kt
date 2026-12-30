@@ -4,7 +4,7 @@ import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Base64
 
-private const val PROTOCOL_VERSION = 2
+private const val PROTOCOL_VERSION = 3
 private const val MAX_QR_CHARS = 1024
 private val SESSION_ID_FORMAT = Regex("[A-Za-z0-9_-]{16}")
 private val TOKEN_FORMAT = Regex("[A-Za-z0-9_-]{32}")

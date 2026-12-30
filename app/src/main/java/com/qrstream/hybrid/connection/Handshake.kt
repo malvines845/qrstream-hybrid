@@ -23,12 +23,14 @@ import kotlinx.coroutines.withContext
 
 private const val PORT = 47531
 private const val MAGIC = 0x51525354
+internal const val CHANNEL_CONTROL = 0
+internal const val CHANNEL_DATA = 1
 private const val HEARTBEAT = 0x48
 private const val HEARTBEAT_INTERVAL_MS = 2000L
 private const val HEARTBEAT_TIMEOUT_MS = 7000
 
 /** Runs blocking socket work. Cancelling the caller closes the socket, which unblocks the work. */
-private suspend fun <T> closingOnCancel(resource: Closeable, block: () -> T): T = coroutineScope {
+internal suspend fun <T> closingOnCancel(resource: Closeable, block: () -> T): T = coroutineScope {
     var finished = false
     val closer = launch(start = CoroutineStart.UNDISPATCHED) {
         try {
@@ -51,8 +53,11 @@ suspend fun ServerSocket.listen(): Unit = withContext(Dispatchers.IO) {
     bind(InetSocketAddress(PORT))
 }
 
-/** Waits up to one second for a client. Returns its open socket once it proves it scanned the QR. */
-suspend fun acceptReceiver(server: ServerSocket, session: PairingPayload): Socket? {
+/** A connection that proved it scanned the QR, for heartbeats or for file data. */
+class Client(val socket: Socket, val isData: Boolean)
+
+/** Waits up to one second for a verified client. */
+suspend fun acceptReceiver(server: ServerSocket, session: PairingPayload): Client? {
     val socket = withContext(Dispatchers.IO) {
         try {
             server.accept()
@@ -60,31 +65,32 @@ suspend fun acceptReceiver(server: ServerSocket, session: PairingPayload): Socke
             null
         }
     } ?: return null
-    var verified = false
-    return try {
-        verified = closingOnCancel(socket) { verify(socket, session) }
-        socket.takeIf { verified }
+    var client: Client? = null
+    try {
+        client = closingOnCancel(socket) { verify(socket, session) }
     } catch (e: IOException) {
         currentCoroutineContext().ensureActive()
-        null
     } finally {
-        if (!verified) socket.close()
+        if (client == null) socket.close()
     }
+    return client
 }
 
-private fun verify(socket: Socket, session: PairingPayload): Boolean {
+private fun verify(socket: Socket, session: PairingPayload): Client? {
     socket.soTimeout = 5000
     val input = DataInputStream(socket.getInputStream())
-    if (input.readInt() != MAGIC) return false
+    if (input.readInt() != MAGIC) return null
     val proof = input.readUTF().toByteArray()
+    val kind = input.read()
     val expected = (session.sessionId + session.token).toByteArray()
-    val valid = MessageDigest.isEqual(proof, expected)
+    val valid = MessageDigest.isEqual(proof, expected) &&
+        (kind == CHANNEL_CONTROL || kind == CHANNEL_DATA)
     socket.getOutputStream().write(if (valid) 1 else 0)
-    return valid
+    return if (valid) Client(socket, kind == CHANNEL_DATA) else null
 }
 
 /** Returns the open socket once the sender has accepted the pairing. */
-suspend fun joinHandshake(host: InetAddress, session: PairingPayload): Socket {
+suspend fun joinHandshake(host: InetAddress, session: PairingPayload, kind: Int): Socket {
     var failure: IOException? = null
     repeat(10) {
         val socket = Socket()
@@ -96,6 +102,7 @@ suspend fun joinHandshake(host: InetAddress, session: PairingPayload): Socket {
                 val output = DataOutputStream(socket.getOutputStream())
                 output.writeInt(MAGIC)
                 output.writeUTF(session.sessionId + session.token)
+                output.writeByte(kind)
                 output.flush()
                 when (socket.getInputStream().read()) {
                     1 -> Unit

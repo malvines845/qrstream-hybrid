@@ -1,7 +1,9 @@
 package com.qrstream.hybrid.ui
 
+import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,6 +26,7 @@ import com.google.zxing.client.android.Intents
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.qrstream.hybrid.R
+import com.qrstream.hybrid.connection.ConnectionRequest
 import com.qrstream.hybrid.pairing.PairingPayload
 
 @Composable
@@ -40,6 +43,15 @@ fun ReceiveScreen() {
             accepted = false
         }
     }
+    var folder by rememberSaveable { mutableStateOf<String?>(null) }
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            folder = uri.toString()
+            accepted = true
+        }
+    }
     val offer = scanned?.let { PairingPayload.parse(it) }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -49,11 +61,15 @@ fun ReceiveScreen() {
             Text("Files: ${offer.fileCount}")
             Text("Total size: ${total ?: "Unknown"}")
             Spacer(Modifier.height(16.dp))
-            if (accepted) {
-                ConnectionStatus(offer, host = false)
+            val destination = folder
+            if (accepted && destination != null) {
+                ConnectionStatus(
+                    ConnectionRequest(offer, host = false, folder = Uri.parse(destination))
+                )
             } else {
-                Button(onClick = { accepted = true }, modifier = Modifier.fillMaxWidth()) {
-                    ButtonLabel(R.drawable.ic_receive, "Accept")
+                Text("Pick or create a subfolder. Android does not allow the Download folder itself.")
+                Button(onClick = { folderPicker.launch(null) }, modifier = Modifier.fillMaxWidth()) {
+                    ButtonLabel(R.drawable.ic_folder, "Accept and choose folder")
                 }
             }
         } else if (scanned != null) {

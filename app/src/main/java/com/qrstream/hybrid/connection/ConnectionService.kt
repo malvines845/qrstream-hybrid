@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
@@ -15,6 +16,7 @@ import androidx.annotation.RequiresApi
 import com.qrstream.hybrid.MainActivity
 import com.qrstream.hybrid.R
 import com.qrstream.hybrid.pairing.PairingPayload
+import com.qrstream.hybrid.transfer.SelectedFile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -36,8 +38,17 @@ private const val WAKE_LOCK_LIMIT_MS = 60 * 60 * 1000L
 
 data class ConnectionState(
     val status: String = "Preparing…",
-    /** True when this session is over and only a new scan can help. */
-    val senderGone: Boolean = false,
+    /** True when this session is over and Retry would not help. */
+    val finished: Boolean = false,
+)
+
+data class ConnectionRequest(
+    val session: PairingPayload,
+    val host: Boolean,
+    /** Sender only. */
+    val files: List<SelectedFile> = emptyList(),
+    /** Receiver only. */
+    val folder: Uri? = null,
 )
 
 /** Owns the connection, so it keeps running in the background and with the screen off. */
@@ -74,7 +85,7 @@ class ConnectionService : Service() {
         } else {
             wakeLock?.acquire(WAKE_LOCK_LIMIT_MS)
             wifiLock?.acquire()
-            attempt(current.first, current.second, startId)
+            attempt(current, startId)
         }
         return START_NOT_STICKY
     }
@@ -92,23 +103,24 @@ class ConnectionService : Service() {
     }
 
     /** Attempts never overlap: each one waits for the previous cleanup. */
-    private fun attempt(session: PairingPayload, host: Boolean, startId: Int) {
+    private fun attempt(request: ConnectionRequest, startId: Int) {
         val previous = job
         previous?.cancel()
         job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 withContext(NonCancellable) { previous?.join() }
                 ensureActive()
-                WifiDirect(applicationContext).connect(session, host) {
+                val summary = WifiDirect(applicationContext).connect(request) {
                     _state.value = ConnectionState(it)
                 }
+                _state.value = ConnectionState(summary, finished = true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SenderGoneException) {
                 ensureActive()
                 _state.value = ConnectionState(
                     "Sender disconnected. Scan the QR code now on the sender's phone.",
-                    senderGone = true,
+                    finished = true,
                 )
             } catch (e: Exception) {
                 ensureActive()
@@ -139,22 +151,24 @@ class ConnectionService : Service() {
     companion object {
         private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         private var job: Job? = null
-        private var target: Pair<PairingPayload, Boolean>? = null
+        private var target: ConnectionRequest? = null
 
         private val _state = MutableStateFlow(ConnectionState())
         val state = _state.asStateFlow()
 
         /** The session being hosted, so a recreated screen can show its QR again. */
         val hostSession: PairingPayload?
-            get() = target?.takeIf { it.second }?.first
+            get() = target?.takeIf { it.host }?.session
 
         /** Does nothing if this session was already requested, for example after rotation. */
-        fun start(context: Context, session: PairingPayload, host: Boolean) {
-            if (target != session to host) request(context, session, host)
+        fun start(context: Context, request: ConnectionRequest) {
+            if (target?.session != request.session || target?.host != request.host) {
+                launchService(context, request)
+            }
         }
 
         fun retry(context: Context) {
-            target?.let { (session, host) -> request(context, session, host) }
+            target?.let { launchService(context, it) }
         }
 
         /** The cancelled attempt leaves the group first, then stops the service itself. */
@@ -163,8 +177,8 @@ class ConnectionService : Service() {
             job?.cancel()
         }
 
-        private fun request(context: Context, session: PairingPayload, host: Boolean) {
-            target = session to host
+        private fun launchService(context: Context, request: ConnectionRequest) {
+            target = request
             _state.value = ConnectionState()
             try {
                 context.startForegroundService(Intent(context, ConnectionService::class.java))

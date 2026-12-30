@@ -27,12 +27,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qrstream.hybrid.R
-import com.qrstream.hybrid.pairing.PairingPayload
+import com.qrstream.hybrid.connection.ConnectionRequest
 
 @Composable
 fun ConnectionStatus(
-    session: PairingPayload,
-    host: Boolean,
+    request: ConnectionRequest,
     viewModel: ConnectionViewModel = viewModel(),
 ) {
     if (Build.VERSION.SDK_INT < 29) {
@@ -73,7 +72,7 @@ fun ConnectionStatus(
         ActivityResultContracts.StartActivityForResult()
     ) { exempt = power.isIgnoringBatteryOptimizations(context.packageName) }
 
-    LaunchedEffect(session, host, granted) {
+    LaunchedEffect(request.session, request.host, granted) {
         val missing = wanted.any {
             context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
@@ -81,9 +80,9 @@ fun ConnectionStatus(
             asked = true
             ask.launch(wanted)
         }
-        if (granted) viewModel.start(session, host)
+        if (granted) viewModel.start(request)
     }
-    DisposableEffect(session, host) {
+    DisposableEffect(request.session, request.host) {
         onDispose {
             // Only a person leaving this screen ends the session. When the system destroys or
             // rotates the activity it is no longer started, and the service carries on.
@@ -93,7 +92,7 @@ fun ConnectionStatus(
     }
 
     Text(if (granted) state.status else "Permission is needed to connect.")
-    if (!state.senderGone) {
+    if (!state.finished) {
         OutlinedButton(
             onClick = { if (granted) viewModel.retry() else ask.launch(wanted) },
             modifier = Modifier.fillMaxWidth(),

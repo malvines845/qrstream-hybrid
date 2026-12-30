@@ -5,18 +5,26 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import androidx.annotation.RequiresApi
 import com.qrstream.hybrid.pairing.PairingPayload
+import com.qrstream.hybrid.transfer.ConnectionLostException
+import com.qrstream.hybrid.transfer.acknowledge
+import com.qrstream.hybrid.transfer.receiveFiles
+import com.qrstream.hybrid.transfer.sendFiles
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -38,6 +46,8 @@ class WifiDirect(private val app: Context) {
         ?: error("Could not start Wi-Fi Direct")
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private var enabled = true
+    @Volatile private var delivered = false
+    @Volatile private var saved = false
     private val wifi = app.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
     private val receiver = object : BroadcastReceiver() {
@@ -50,8 +60,8 @@ class WifiDirect(private val app: Context) {
         }
     }
 
-    /** Runs until cancelled or the link fails, then removes the group before returning. */
-    suspend fun connect(session: PairingPayload, host: Boolean, onStatus: (String) -> Unit) {
+    /** Moves the files, then removes the group. Returns a summary once they have all arrived. */
+    suspend fun connect(request: ConnectionRequest, onStatus: (String) -> Unit): String {
         val filter = IntentFilter().apply {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
@@ -59,7 +69,7 @@ class WifiDirect(private val app: Context) {
         app.registerReceiver(receiver, filter)
         try {
             leaveGroup()
-            if (host) host(session, onStatus) else join(session, onStatus)
+            return if (request.host) host(request, onStatus) else join(request, onStatus)
         } finally {
             app.unregisterReceiver(receiver)
             withContext(NonCancellable) {
@@ -74,7 +84,8 @@ class WifiDirect(private val app: Context) {
         .setPassphrase(session.token)
         .build()
 
-    private suspend fun host(session: PairingPayload, onStatus: (String) -> Unit) {
+    private suspend fun host(request: ConnectionRequest, onStatus: (String) -> Unit): String {
+        val session = request.session
         var failure: Int? = null
         for (attempt in 1..3) {
             delay(1000)
@@ -93,31 +104,64 @@ class WifiDirect(private val app: Context) {
             server.listen()
             coroutineScope {
                 onStatus("Waiting for the receiver…")
-                launch {
-                    var peer: Job? = null
-                    while (true) {
-                        val socket = acceptReceiver(server, session) ?: continue
-                        // Newest verified connection wins, so a dropped receiver can come back.
-                        peer?.cancel()
-                        peer = launch(start = CoroutineStart.UNDISPATCHED) {
-                            onStatus("Connected. Receiver verified.")
-                            keepAlive(socket)
-                            onStatus("Receiver disconnected. Waiting…")
-                        }
-                    }
-                }
-                while (true) {
+                val acceptor = launch { serve(server, request, onStatus) }
+                while (!delivered) {
                     awaitChange()
-                    check(enabled) { "Wi-Fi Direct was turned off" }
-                    check(isOwner()) { "The group was removed" }
+                    check(delivered || enabled) { "Wi-Fi Direct was turned off" }
+                    check(delivered || isOwner()) { "The group was removed" }
                 }
+                acceptor.cancel()
             }
         } finally {
             server.close()
         }
+        return "Sent ${request.files.size} file(s)."
     }
 
-    private suspend fun join(session: PairingPayload, onStatus: (String) -> Unit) {
+    /** Accepts until cancelled. The newest heartbeat connection owns the transfer. */
+    private suspend fun serve(
+        server: ServerSocket,
+        request: ConnectionRequest,
+        onStatus: (String) -> Unit,
+    ): Unit = coroutineScope {
+        var peer: Job? = null
+        var transfer: Job? = null
+        while (true) {
+            val client = acceptReceiver(server, request.session) ?: continue
+            if (!client.isData) {
+                // A dropped receiver reconnects here, replacing what it had before.
+                transfer?.cancel()
+                peer?.cancel()
+                peer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    onStatus("Connected. Receiver verified.")
+                    keepAlive(client.socket)
+                    transfer?.cancelAndJoin()
+                    if (!delivered) onStatus("Receiver disconnected. Waiting…")
+                }
+            } else if (peer?.isActive != true) {
+                client.socket.close()
+            } else {
+                transfer?.cancel()
+                transfer = launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.socket.use { socket ->
+                        try {
+                            closingOnCancel(socket) {
+                                sendFiles(socket, app.contentResolver, request.files, onStatus)
+                                delivered = true
+                                changes.trySend(Unit)
+                            }
+                        } catch (e: IOException) {
+                            ensureActive()
+                            onStatus("Transfer interrupted. Waiting for the receiver to retry…")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun join(request: ConnectionRequest, onStatus: (String) -> Unit): String {
+        val session = request.session
         var address: InetAddress? = null
         var reason = ""
         for (attempt in 1..3) {
@@ -128,23 +172,58 @@ class WifiDirect(private val app: Context) {
             if (address != null) break
             leaveGroup()
         }
-        val socket = joinHandshake(checkNotNull(address) { "Sender not found$reason" }, session)
-        socket.use {
+        val owner = checkNotNull(address) { "Sender not found$reason" }
+        val folder = checkNotNull(request.folder) { "No destination folder" }
+        val control = joinHandshake(owner, session, CHANNEL_CONTROL)
+        control.use {
             onStatus("Connected to the sender.")
             coroutineScope {
                 var beating = true
+                var receiving = true
                 val heartbeat = launch(start = CoroutineStart.UNDISPATCHED) {
-                    keepAlive(socket)
+                    keepAlive(control)
                     beating = false
                     changes.trySend(Unit)
                 }
-                while (beating && enabled && isClient()) awaitChange()
+                val transfer = launch {
+                    try {
+                        receive(owner, session, folder, onStatus)
+                    } catch (e: ConnectionLostException) {
+                        beating = false // Same outcome as a silent heartbeat.
+                    }
+                    receiving = false
+                    changes.trySend(Unit)
+                }
+                while (receiving && beating && enabled && isClient()) awaitChange()
+                if (!saved) transfer.cancel()
+                transfer.join() // The heartbeat must outlive the acknowledgement.
                 heartbeat.cancel()
             }
         }
+        if (saved) return "Saved ${session.fileCount} file(s) to the chosen folder."
         delay(1000) // Lets a Wi-Fi-off broadcast arrive before blaming the sender.
         check(enabled && wifi.isWifiEnabled) { "Wi-Fi Direct was turned off" }
         throw SenderGoneException()
+    }
+
+    private suspend fun receive(
+        owner: InetAddress,
+        session: PairingPayload,
+        folder: Uri,
+        onStatus: (String) -> Unit,
+    ) {
+        val data = try {
+            joinHandshake(owner, session, CHANNEL_DATA)
+        } catch (e: IOException) {
+            throw ConnectionLostException(e)
+        }
+        data.use { socket ->
+            closingOnCancel(socket) {
+                receiveFiles(socket, app.contentResolver, folder, session, onStatus)
+                saved = true
+                acknowledge(socket, session.fileCount)
+            }
+        }
     }
 
     private suspend fun awaitOwnerAddress(): InetAddress? = withTimeoutOrNull(15_000) {

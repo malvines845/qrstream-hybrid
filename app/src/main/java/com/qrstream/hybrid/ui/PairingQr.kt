@@ -18,11 +18,13 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import com.qrstream.hybrid.R
+import com.qrstream.hybrid.connection.ConnectionRequest
 import com.qrstream.hybrid.pairing.PairingPayload
 import com.qrstream.hybrid.pairing.encodeQr
+import com.qrstream.hybrid.transfer.SelectedFile
 
 @Composable
-fun PairingQr(session: PairingPayload, onCancel: () -> Unit) {
+fun PairingQr(session: PairingPayload, files: List<SelectedFile>, onCancel: () -> Unit) {
     val qr = remember(session) { encodeQr(session.encode()).asImageBitmap() }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Image(
@@ -33,7 +35,7 @@ fun PairingQr(session: PairingPayload, onCancel: () -> Unit) {
         )
         Spacer(Modifier.height(16.dp))
         Text("Let the receiver scan this code.")
-        ConnectionStatus(session, host = true)
+        ConnectionStatus(ConnectionRequest(session, host = true, files = files))
         Spacer(Modifier.height(16.dp))
         OutlinedButton(onClick = onCancel, modifier = Modifier.fillMaxWidth()) {
             ButtonLabel(R.drawable.ic_close, "Cancel")
