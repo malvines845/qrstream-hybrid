@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.IBinder
@@ -27,11 +28,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val CHANNEL_ID = "connection"
 private const val NOTIFICATION_ID = 1
+private const val ACTION_STOP = "com.qrstream.hybrid.STOP"
 
 /** Safety net so a forgotten session cannot keep the CPU awake all day. */
 private const val WAKE_LOCK_LIMIT_MS = 60 * 60 * 1000L
@@ -56,6 +60,7 @@ data class ConnectionRequest(
 class ConnectionService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var lastStartId = 0
 
     @Suppress("DEPRECATION") // Termux holds this mode. Android 14+ usually weakens it.
     override fun onCreate() {
@@ -74,6 +79,13 @@ class ConnectionService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
+        if (intent?.action == ACTION_STOP) {
+            stop()
+            // A running attempt stops the service itself once its cleanup is done.
+            if (job?.isCompleted != false) stopSelf(startId)
+            return START_NOT_STICKY
+        }
         startForeground(
             NOTIFICATION_ID,
             notification(),
@@ -81,11 +93,12 @@ class ConnectionService : Service() {
         )
         val current = target
         if (current == null) {
-            stopSelf(startId) // The screen was left before this call arrived.
+            // Stopped before this call arrived.
+            if (job?.isCompleted != false) stopSelf(startId)
         } else {
             wakeLock?.acquire(WAKE_LOCK_LIMIT_MS)
             wifiLock?.acquire()
-            attempt(current, startId)
+            attempt(current)
         }
         return START_NOT_STICKY
     }
@@ -103,16 +116,19 @@ class ConnectionService : Service() {
     }
 
     /** Attempts never overlap: each one waits for the previous cleanup. */
-    private fun attempt(request: ConnectionRequest, startId: Int) {
+    private fun attempt(request: ConnectionRequest) {
         val previous = job
         previous?.cancel()
-        job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        val next = scope.launch(start = CoroutineStart.LAZY) {
+            val self = coroutineContext.job
             try {
                 withContext(NonCancellable) { previous?.join() }
                 ensureActive()
-                val summary = WifiDirect(applicationContext).connect(request) {
-                    _state.value = ConnectionState(it)
+                val summary = WifiDirect(applicationContext).connect(request) { text ->
+                    // Also called from I/O threads: a stopped attempt must not change the state.
+                    _state.update { old -> if (self.isActive) ConnectionState(text) else old }
                 }
+                ensureActive()
                 _state.value = ConnectionState(summary, finished = true)
             } catch (e: CancellationException) {
                 throw e
@@ -126,9 +142,12 @@ class ConnectionService : Service() {
                 ensureActive()
                 _state.value = ConnectionState("Failed: ${e.message}. Press Retry.")
             } finally {
-                stopSelf(startId) // Ignored by the system if a newer start was requested.
+                // A newer attempt keeps the service; otherwise this one ends it.
+                if (job === self) stopSelf(lastStartId)
             }
         }
+        job = next
+        next.start()
     }
 
     private fun notification(): Notification {
@@ -139,11 +158,23 @@ class ConnectionService : Service() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE,
         )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ConnectionService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stopAction = Notification.Action.Builder(
+            Icon.createWithResource(this, R.drawable.ic_close),
+            "Stop",
+            stopIntent,
+        ).build()
         return Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_qr)
             .setContentTitle("QRStream Hybrid")
             .setContentText("Connection active")
             .setContentIntent(open)
+            .addAction(stopAction)
             .setOngoing(true)
             .build()
     }
@@ -156,12 +187,24 @@ class ConnectionService : Service() {
         private val _state = MutableStateFlow(ConnectionState())
         val state = _state.asStateFlow()
 
+        /** The session the user asked for. Stop clears it, and only a user action sets it. */
+        private val _openSession = MutableStateFlow<String?>(null)
+        val openSession = _openSession.asStateFlow()
+
         /** The session being hosted, so a recreated screen can show its QR again. */
         val hostSession: PairingPayload?
             get() = target?.takeIf { it.host }?.session
 
-        /** Does nothing if this session was already requested, for example after rotation. */
+        /** Call from a user action only: creating a QR code, or accepting one. */
+        fun open(sessionId: String) {
+            stop()
+            _openSession.value = sessionId
+            _state.value = ConnectionState()
+        }
+
+        /** Ignores stopped sessions and, for example after rotation, repeated requests. */
         fun start(context: Context, request: ConnectionRequest) {
+            if (request.session.sessionId != _openSession.value) return
             if (target?.session != request.session || target?.host != request.host) {
                 launchService(context, request)
             }
@@ -171,10 +214,12 @@ class ConnectionService : Service() {
             target?.let { launchService(context, it) }
         }
 
-        /** The cancelled attempt leaves the group first, then stops the service itself. */
+        /** Ends the session: sockets close now, and the service stops after cleanup. */
         fun stop() {
+            _openSession.value = null
             target = null
             job?.cancel()
+            _state.value = ConnectionState("Stopped.", finished = true)
         }
 
         private fun launchService(context: Context, request: ConnectionRequest) {

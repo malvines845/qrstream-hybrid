@@ -11,6 +11,8 @@ import com.qrstream.hybrid.transfer.SelectedFile
 import com.qrstream.hybrid.transfer.readSelectedFile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -24,15 +26,28 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
     private val _session = MutableStateFlow(ConnectionService.hostSession)
     val session = _session.asStateFlow()
 
+    init {
+        // A QR code stays on screen only while its session is open.
+        ConnectionService.openSession.onEach {
+            if (_session.value?.sessionId != ConnectionService.openSession.value) {
+                _session.value = null
+            }
+        }.launchIn(viewModelScope)
+    }
+
     fun createSession() {
         val selected = _files.value
         if (selected.isEmpty()) return
         val sizes = selected.mapNotNull { it.sizeBytes }
         val total = if (sizes.size == selected.size) sizes.sum() else null
-        _session.value = PairingPayload.create(Build.MODEL, selected.size, total)
+        val created = PairingPayload.create(Build.MODEL, selected.size, total)
+        ConnectionService.open(created.sessionId) // This button press allows hosting.
+        _session.value = created
     }
 
-    fun clearSession() {
+    /** Ends the session for good and shows the file list again. */
+    fun cancelSession() {
+        ConnectionService.stop()
         _session.value = null
     }
 
@@ -42,7 +57,7 @@ class SendViewModel(application: Application) : AndroidViewModel(application) {
             val read = uris.mapNotNull { resolver.readSelectedFile(it) }
             _failedCount.value = uris.size - read.size
             _files.update { old -> (old + read).distinctBy { it.uri } }
-            clearSession()
+            _session.value = null
         }
     }
 

@@ -13,8 +13,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -27,6 +30,7 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.qrstream.hybrid.R
 import com.qrstream.hybrid.connection.ConnectionRequest
+import com.qrstream.hybrid.connection.ConnectionService
 import com.qrstream.hybrid.pairing.PairingPayload
 
 @Composable
@@ -39,6 +43,7 @@ fun ReceiveScreen() {
         cameraDenied =
             result.originalIntent?.hasExtra(Intents.Scan.MISSING_CAMERA_PERMISSION) == true
         result.contents?.let {
+            ConnectionService.stop()
             scanned = it
             accepted = false
         }
@@ -47,12 +52,24 @@ fun ReceiveScreen() {
     val folderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
-        if (uri != null) {
+        val picked = scanned?.let { PairingPayload.parse(it) }
+        if (uri != null && picked != null) {
             folder = uri.toString()
+            ConnectionService.open(picked.sessionId)
             accepted = true
         }
     }
     val offer = scanned?.let { PairingPayload.parse(it) }
+    val openSession by ConnectionService.openSession.collectAsState()
+    val state by ConnectionService.state.collectAsState()
+    // Stopped from the notification, or the app process restarted: forget the old offer.
+    LaunchedEffect(openSession, accepted) {
+        if (accepted && ConnectionService.openSession.value != offer?.sessionId) {
+            accepted = false
+            scanned = null
+        }
+    }
+    val running = accepted && offer?.sessionId == openSession && !state.finished
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         if (offer != null) {
@@ -87,17 +104,28 @@ fun ReceiveScreen() {
             )
         }
         Spacer(Modifier.height(16.dp))
-        Button(
-            onClick = {
-                scanner.launch(
-                    ScanOptions()
-                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                        .setPrompt("Scan the sender's QR code")
-                        .setBeepEnabled(false)
-                        .setOrientationLocked(false)
-                )
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { ButtonLabel(R.drawable.ic_qr, "Scan QR") }
+        if (running) {
+            OutlinedButton(
+                onClick = {
+                    ConnectionService.stop()
+                    accepted = false
+                    scanned = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { ButtonLabel(R.drawable.ic_close, "Stop") }
+        } else {
+            Button(
+                onClick = {
+                    scanner.launch(
+                        ScanOptions()
+                            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                            .setPrompt("Scan the sender's QR code")
+                            .setBeepEnabled(false)
+                            .setOrientationLocked(false)
+                    )
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { ButtonLabel(R.drawable.ic_qr, "Scan QR") }
+        }
     }
 }

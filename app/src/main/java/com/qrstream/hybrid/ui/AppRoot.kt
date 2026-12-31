@@ -1,6 +1,7 @@
 package com.qrstream.hybrid.ui
 
 import com.qrstream.hybrid.R
+import com.qrstream.hybrid.connection.ConnectionService
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Column
@@ -44,12 +45,17 @@ fun AppRoot() {
     }
     MaterialTheme(colorScheme = colors) {
         var screen by rememberSaveable { mutableStateOf(Screen.Home) }
-        BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
+        // Back ends the session for good. Home and screen off never pass through here.
+        val leave = {
+            if (screen == Screen.Send || screen == Screen.Receive) ConnectionService.stop()
+            screen = Screen.Home
+        }
+        BackHandler(enabled = screen != Screen.Home) { leave() }
 
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp)) {
                 if (screen != Screen.Home) {
-                    TextButton(onClick = { screen = Screen.Home }) { ButtonLabel(R.drawable.ic_back, "Back") }
+                    TextButton(onClick = leave) { ButtonLabel(R.drawable.ic_back, "Back") }
                 }
                 Text(screen.title, style = MaterialTheme.typography.headlineMedium)
                 Spacer(Modifier.height(24.dp))

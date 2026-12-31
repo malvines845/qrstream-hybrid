@@ -58,20 +58,26 @@ class Client(val socket: Socket, val isData: Boolean)
 
 /** Waits up to one second for a verified client. */
 suspend fun acceptReceiver(server: ServerSocket, session: PairingPayload): Client? {
-    val socket = withContext(Dispatchers.IO) {
-        try {
-            server.accept()
-        } catch (e: SocketTimeoutException) {
-            null
-        }
-    } ?: return null
+    var socket: Socket? = null
     var client: Client? = null
     try {
-        client = closingOnCancel(socket) { verify(socket, session) }
-    } catch (e: IOException) {
-        currentCoroutineContext().ensureActive()
+        withContext(Dispatchers.IO) {
+            try {
+                socket = server.accept()
+            } catch (e: SocketTimeoutException) {
+                // Nobody yet.
+            }
+        }
+        val accepted = socket
+        if (accepted != null) {
+            try {
+                client = closingOnCancel(accepted) { verify(accepted, session) }
+            } catch (e: IOException) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
     } finally {
-        if (client == null) socket.close()
+        if (client == null) socket?.close() // Also covers a Stop right after accept.
     }
     return client
 }

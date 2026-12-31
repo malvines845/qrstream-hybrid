@@ -40,7 +40,7 @@ fun SendScreen(viewModel: SendViewModel = viewModel()) {
     val session by viewModel.session.collectAsState()
     val current = session
     if (current != null) {
-        PairingQr(current, files, onCancel = viewModel::clearSession)
+        PairingQr(current, files, onCancel = viewModel::cancelSession)
         return
     }
 

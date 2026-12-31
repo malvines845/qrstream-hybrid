@@ -7,14 +7,12 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -24,7 +22,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.qrstream.hybrid.R
 import com.qrstream.hybrid.connection.ConnectionRequest
@@ -39,7 +36,6 @@ fun ConnectionStatus(
         return
     }
     val context = LocalContext.current
-    val activity = context as? ComponentActivity
     val needed = if (Build.VERSION.SDK_INT >= 33) {
         arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
     } else {
@@ -82,17 +78,8 @@ fun ConnectionStatus(
         }
         if (granted) viewModel.start(request)
     }
-    DisposableEffect(request.session, request.host) {
-        onDispose {
-            // Only a person leaving this screen ends the session. When the system destroys or
-            // rotates the activity it is no longer started, and the service carries on.
-            val started = activity?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.STARTED)
-            if (started == true) viewModel.stop()
-        }
-    }
-
     Text(if (granted) state.status else "Permission is needed to connect.")
-    if (!state.finished) {
+    if (!granted || !state.finished) {
         OutlinedButton(
             onClick = { if (granted) viewModel.retry() else ask.launch(wanted) },
             modifier = Modifier.fillMaxWidth(),

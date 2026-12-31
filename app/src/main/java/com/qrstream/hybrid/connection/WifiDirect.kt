@@ -8,8 +8,10 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
+import android.os.SystemClock
 import androidx.annotation.RequiresApi
 import com.qrstream.hybrid.pairing.PairingPayload
 import com.qrstream.hybrid.transfer.ConnectionLostException
@@ -23,6 +25,7 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
@@ -32,6 +35,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+private const val GROUP_PREFIX = "DIRECT-qs-"
+private const val IDLE_LIMIT_MS = 3 * 60 * 1000L
 
 /** The receiver lost a verified sender, so it has to scan again. */
 class SenderGoneException : Exception("Sender disconnected")
@@ -48,6 +54,10 @@ class WifiDirect(private val app: Context) {
     private var enabled = true
     @Volatile private var delivered = false
     @Volatile private var saved = false
+    private var peer: Job? = null
+    /** A create or join request whose group has not been seen yet. */
+    private var pendingCreate = false
+    private var pendingJoin = false
     private val wifi = app.getSystemService(Context.WIFI_SERVICE) as WifiManager
 
     private val receiver = object : BroadcastReceiver() {
@@ -68,19 +78,39 @@ class WifiDirect(private val app: Context) {
         }
         app.registerReceiver(receiver, filter)
         try {
-            leaveGroup()
-            return if (request.host) host(request, onStatus) else join(request, onStatus)
+            return coroutineScope {
+                var completed = false
+                // Stop takes the link down at once, even while a storage call still blocks.
+                val onStop = launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        if (!completed) {
+                            withContext(NonCancellable) {
+                                delay(300) // Lets the closing sockets say goodbye first.
+                                leaveOwnGroup()
+                            }
+                        }
+                    }
+                }
+                clearOldGroup()
+                val summary =
+                    if (request.host) host(request, onStatus) else join(request, onStatus)
+                completed = true
+                onStop.cancel()
+                summary
+            }
         } finally {
             app.unregisterReceiver(receiver)
             withContext(NonCancellable) {
-                leaveGroup()
+                leaveOwnGroup()
                 channel.close()
             }
         }
     }
 
     private fun config(session: PairingPayload) = WifiP2pConfig.Builder()
-        .setNetworkName("DIRECT-qs-${session.sessionId}")
+        .setNetworkName(GROUP_PREFIX + session.sessionId)
         .setPassphrase(session.token)
         .build()
 
@@ -89,8 +119,10 @@ class WifiDirect(private val app: Context) {
         var failure: Int? = null
         for (attempt in 1..3) {
             delay(1000)
+            pendingCreate = true
             failure = action { manager.createGroup(channel, config(session), it) }
             if (failure == null) break
+            pendingCreate = false
         }
         check(failure == null) { "Could not create group (code $failure). Check that Wi-Fi is on" }
         val formed = withTimeoutOrNull(10_000) {
@@ -98,6 +130,7 @@ class WifiDirect(private val app: Context) {
             true
         }
         check(formed == true) { "The group did not form" }
+        pendingCreate = false
 
         val server = ServerSocket()
         try {
@@ -105,10 +138,16 @@ class WifiDirect(private val app: Context) {
             coroutineScope {
                 onStatus("Waiting for the receiver…")
                 val acceptor = launch { serve(server, request, onStatus) }
+                var lastReceiver = SystemClock.elapsedRealtime()
                 while (!delivered) {
                     awaitChange()
                     check(delivered || enabled) { "Wi-Fi Direct was turned off" }
                     check(delivered || isOwner()) { "The group was removed" }
+                    val now = SystemClock.elapsedRealtime()
+                    if (peer?.isActive == true) lastReceiver = now
+                    check(delivered || now - lastReceiver < IDLE_LIMIT_MS) {
+                        "No receiver for 3 minutes"
+                    }
                 }
                 acceptor.cancel()
             }
@@ -124,7 +163,6 @@ class WifiDirect(private val app: Context) {
         request: ConnectionRequest,
         onStatus: (String) -> Unit,
     ): Unit = coroutineScope {
-        var peer: Job? = null
         var transfer: Job? = null
         while (true) {
             val client = acceptReceiver(server, request.session) ?: continue
@@ -167,11 +205,18 @@ class WifiDirect(private val app: Context) {
         for (attempt in 1..3) {
             onStatus("Connecting, attempt $attempt of 3…")
             delay(1500)
+            pendingJoin = true
             val failure = action { manager.connect(channel, config(session), it) }
-            if (failure == null) address = awaitOwnerAddress() else reason = " (code $failure)"
+            if (failure == null) {
+                address = awaitOwnerAddress()
+            } else {
+                pendingJoin = false // Nothing of ours to cancel.
+                reason = " (code $failure)"
+            }
             if (address != null) break
-            leaveGroup()
+            leaveOwnGroup()
         }
+        pendingJoin = false
         val owner = checkNotNull(address) { "Sender not found$reason" }
         val folder = checkNotNull(request.folder) { "No destination folder" }
         val control = joinHandshake(owner, session, CHANNEL_CONTROL)
@@ -238,13 +283,37 @@ class WifiDirect(private val app: Context) {
         address
     }
 
-    /** Cancels negotiation, removes the group, and waits until the system reports it gone. */
-    private suspend fun leaveGroup() {
-        withTimeoutOrNull(5000) {
-            action { manager.cancelConnect(channel, it) }
-            action { manager.removeGroup(channel, it) }
+    /** Removes a leftover of our own, then refuses to start over somebody else's group. */
+    private suspend fun clearOldGroup() {
+        leaveOwnGroup()
+        val free = withTimeoutOrNull(3000) {
             while (connectionInfo()?.groupFormed == true) delay(300)
+            true
         }
+        check(free == true) { "Another app is using Wi-Fi Direct. Disconnect it or toggle Wi-Fi" }
+    }
+
+    /** Leaves only a group made by QRStream. Anyone else's Wi-Fi Direct group is left alone. */
+    private suspend fun leaveOwnGroup() {
+        withTimeoutOrNull(6000) {
+            if (pendingJoin) action { manager.cancelConnect(channel, it) }
+            // A request still in flight can produce its group a moment later, so keep looking.
+            var clear = if (pendingJoin || pendingCreate) 10 else 1
+            while (clear > 0) {
+                if (groupInfo()?.networkName?.startsWith(GROUP_PREFIX) == true) {
+                    action { manager.removeGroup(channel, it) }
+                } else {
+                    clear--
+                }
+                if (clear > 0) delay(300)
+            }
+        }
+        pendingJoin = false
+        pendingCreate = false
+    }
+
+    private suspend fun groupInfo(): WifiP2pGroup? = suspendCancellableCoroutine { cont ->
+        manager.requestGroupInfo(channel) { cont.resume(it) }
     }
 
     /** Wakes on a broadcast, or after two seconds in case one was missed. */

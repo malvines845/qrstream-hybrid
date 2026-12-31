@@ -16,8 +16,4 @@ class ConnectionViewModel(application: Application) : AndroidViewModel(applicati
     fun retry() {
         ConnectionService.retry(getApplication<Application>())
     }
-
-    fun stop() {
-        ConnectionService.stop()
-    }
 }
