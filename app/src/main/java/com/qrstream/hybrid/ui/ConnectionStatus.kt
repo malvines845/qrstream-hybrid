@@ -9,32 +9,27 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.qrstream.hybrid.R
 import com.qrstream.hybrid.connection.ConnectionRequest
 
+/** What a screen needs to know about its connection. Retry also asks for a missing permission. */
+class Link(val supported: Boolean, val granted: Boolean, val retry: () -> Unit)
+
+/** Asks for permissions, then starts the connection for [request]. */
 @Composable
-fun ConnectionStatus(
+fun rememberLink(
     request: ConnectionRequest,
     viewModel: ConnectionViewModel = viewModel(),
-) {
-    if (Build.VERSION.SDK_INT < 29) {
-        Text("Connecting needs Android 10 or newer.")
-        return
-    }
+): Link {
+    if (Build.VERSION.SDK_INT < 29) return Link(supported = false, granted = false, retry = {})
     val context = LocalContext.current
     val needed = if (Build.VERSION.SDK_INT >= 33) {
         arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
@@ -55,18 +50,9 @@ fun ConnectionStatus(
     }
     var granted by remember { mutableStateOf(allGranted()) }
     var asked by rememberSaveable { mutableStateOf(false) }
-    val state by viewModel.state.collectAsState()
     val ask = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted = allGranted() }
-
-    val power = context.getSystemService(PowerManager::class.java)
-    var exempt by remember {
-        mutableStateOf(power.isIgnoringBatteryOptimizations(context.packageName))
-    }
-    val askBattery = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { exempt = power.isIgnoringBatteryOptimizations(context.packageName) }
 
     LaunchedEffect(request.session, request.host, granted) {
         val missing = wanted.any {
@@ -78,25 +64,31 @@ fun ConnectionStatus(
         }
         if (granted) viewModel.start(request)
     }
-    Text(if (granted) state.status else "Permission is needed to connect.")
-    if (!granted || !state.finished) {
-        OutlinedButton(
-            onClick = { if (granted) viewModel.retry() else ask.launch(wanted) },
-            modifier = Modifier.fillMaxWidth(),
-        ) { ButtonLabel(R.drawable.ic_history, "Retry") }
+    return Link(
+        supported = true,
+        granted = granted,
+        retry = { if (granted) viewModel.retry() else ask.launch(wanted) },
+    )
+}
+
+/** Returns a way to ask for the battery exemption, or null when it is already granted. */
+@Composable
+fun rememberBackgroundRequest(): (() -> Unit)? {
+    val context = LocalContext.current
+    val power = context.getSystemService(PowerManager::class.java)
+    var exempt by remember {
+        mutableStateOf(power.isIgnoringBatteryOptimizations(context.packageName))
     }
-    // Termux asks for this too. A button keeps it apart from the permission dialogs.
-    if (!exempt) {
-        OutlinedButton(
-            onClick = {
-                askBattery.launch(
-                    Intent(
-                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:${context.packageName}"),
-                    )
-                )
-            },
-            modifier = Modifier.fillMaxWidth(),
-        ) { ButtonLabel(R.drawable.ic_settings, "Allow background activity") }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { exempt = power.isIgnoringBatteryOptimizations(context.packageName) }
+    if (exempt) return null
+    return {
+        launcher.launch(
+            Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:${context.packageName}"),
+            )
+        )
     }
 }

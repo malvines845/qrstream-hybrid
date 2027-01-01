@@ -2,6 +2,7 @@ package com.qrstream.hybrid.transfer
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.webkit.MimeTypeMap
 import com.qrstream.hybrid.pairing.PairingPayload
@@ -25,16 +26,30 @@ class ConnectionLostException(cause: IOException) : Exception("Connection lost",
 /** A file could not be read or written. */
 class TransferException(message: String) : Exception(message)
 
+data class TransferProgress(
+    val fileName: String,
+    val fileSize: Long?,
+    val fileNumber: Int,
+    val fileCount: Int,
+    /** Bytes moved across all files. */
+    val doneBytes: Long,
+    /** Null when a file size is unknown. */
+    val totalBytes: Long?,
+    val bytesPerSecond: Long,
+)
+
 /** Streams every file, then waits for the receiver to confirm. Blocking. */
 fun sendFiles(
     socket: Socket,
     resolver: ContentResolver,
     files: List<SelectedFile>,
-    onStatus: (String) -> Unit,
+    onProgress: (TransferProgress) -> Unit,
 ) {
     socket.soTimeout = 0 // The heartbeat connection is what detects a dead peer.
     val output = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), CHUNK))
     val buffer = ByteArray(CHUNK)
+    val total = if (files.all { it.sizeBytes != null }) files.sumOf { it.sizeBytes ?: 0L } else null
+    val meter = TransferMeter(files.size, total, onProgress)
     output.writeInt(files.size)
     files.forEachIndexed { index, file ->
         output.writeUTF(file.name.take(255))
@@ -44,8 +59,7 @@ fun sendFiles(
             output.flush()
             throw TransferException("Could not read ${file.name}")
         }
-        val label = "Sending ${index + 1}/${files.size}: ${file.name}"
-        val progress = Progress(label, file.sizeBytes, onStatus)
+        meter.startFile(index + 1, file.name, file.sizeBytes)
         val source = runCatching { resolver.openInputStream(file.uri) }.getOrNull() ?: fail()
         source.use {
             while (true) {
@@ -58,12 +72,13 @@ fun sendFiles(
                 if (count == 0) continue
                 output.writeInt(count)
                 output.write(buffer, 0, count)
-                progress.add(count)
+                meter.add(count)
             }
         }
         output.writeInt(END_OF_FILE)
         output.flush()
     }
+    meter.publish()
     if (DataInputStream(socket.getInputStream()).readInt() != files.size) {
         throw IOException("The receiver did not confirm")
     }
@@ -75,8 +90,9 @@ fun receiveFiles(
     resolver: ContentResolver,
     folder: Uri,
     offer: PairingPayload,
-    onStatus: (String) -> Unit,
+    onProgress: (TransferProgress) -> Unit,
 ) {
+    val meter = TransferMeter(offer.fileCount, offer.totalBytes, onProgress)
     socket.soTimeout = 0
     val input = DataInputStream(BufferedInputStream(socket.getInputStream(), CHUNK))
     val parent = DocumentsContract.buildDocumentUriUsingTree(
@@ -93,8 +109,7 @@ fun receiveFiles(
         val document = createDocument(resolver, parent, name)
         var complete = false
         try {
-            val label = "Receiving ${index + 1}/${offer.fileCount}: $name"
-            val progress = Progress(label, size.takeIf { it >= 0 }, onStatus)
+            meter.startFile(index + 1, name, size.takeIf { it >= 0 })
             val output = resolver.openOutputStream(document)
                 ?: throw TransferException("Could not write $name")
             var written = 0L
@@ -114,7 +129,7 @@ fun receiveFiles(
                         "More data than the QR code announced"
                     }
                     it.write(buffer, 0, count)
-                    progress.add(count)
+                    meter.add(count)
                 }
             }
             check(size < 0 || written == size) { "$name is incomplete" }
@@ -124,6 +139,7 @@ fun receiveFiles(
             if (!complete) runCatching { DocumentsContract.deleteDocument(resolver, document) }
         }
     }
+    meter.publish()
 }
 
 /** Tells the sender everything is saved, then waits briefly so the message is not cut off. */
@@ -165,29 +181,42 @@ private fun safeName(raw: String): String {
     return (base + extension).ifEmpty { "file" }
 }
 
-/** Reports progress only when the visible text changes. */
-private class Progress(
-    private val label: String,
-    private val size: Long?,
-    private val onStatus: (String) -> Unit,
+/** Counts bytes and reports them at most five times a second. */
+private class TransferMeter(
+    private val fileCount: Int,
+    private val totalBytes: Long?,
+    private val onProgress: (TransferProgress) -> Unit,
 ) {
     private var done = 0L
-    private var shown = ""
+    private var speed = 0L
+    private var markBytes = 0L
+    private var markTime = SystemClock.elapsedRealtime()
+    private var published = 0L
+    private var name = ""
+    private var size: Long? = null
+    private var number = 0
 
-    init {
-        add(0)
+    fun startFile(number: Int, name: String, size: Long?) {
+        this.number = number
+        this.name = name
+        this.size = size
+        publish()
     }
 
     fun add(count: Int) {
         done += count
-        val amount = if (size != null && size > 0) {
-            "${done * 100 / size}%"
-        } else {
-            "${done / 1_000_000} MB"
+        val now = SystemClock.elapsedRealtime()
+        if (now - markTime >= 500) {
+            val current = (done - markBytes) * 1000 / (now - markTime)
+            speed = if (speed == 0L) current else (speed + current) / 2
+            markTime = now
+            markBytes = done
         }
-        if (amount != shown) {
-            shown = amount
-            onStatus("$label ($amount)")
-        }
+        if (now - published >= 200) publish()
+    }
+
+    fun publish() {
+        published = SystemClock.elapsedRealtime()
+        onProgress(TransferProgress(name, size, number, fileCount, done, totalBytes, speed))
     }
 }

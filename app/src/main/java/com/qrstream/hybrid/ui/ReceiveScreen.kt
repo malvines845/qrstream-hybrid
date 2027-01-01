@@ -11,9 +11,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -23,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.google.zxing.client.android.Intents
@@ -34,7 +33,7 @@ import com.qrstream.hybrid.connection.ConnectionService
 import com.qrstream.hybrid.pairing.PairingPayload
 
 @Composable
-fun ReceiveScreen() {
+fun ReceiveScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     var scanned by rememberSaveable { mutableStateOf<String?>(null) }
     var cameraDenied by rememberSaveable { mutableStateOf(false) }
@@ -69,63 +68,92 @@ fun ReceiveScreen() {
             scanned = null
         }
     }
-    val running = accepted && offer?.sessionId == openSession && !state.finished
+    val palette = LocalPalette.current
+    val askBackground = rememberBackgroundRequest()
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-        if (offer != null) {
-            val total = offer.totalBytes?.let { Formatter.formatFileSize(context, it) }
-            Text("Sender: ${offer.senderName}")
-            Text("Files: ${offer.fileCount}")
-            Text("Total size: ${total ?: "Unknown"}")
+    val destination = folder
+    if (accepted && destination != null && offer != null && offer.sessionId == openSession) {
+        val link = rememberLink(
+            ConnectionRequest(offer, host = false, folder = Uri.parse(destination))
+        )
+        TransferScreen(
+            title = "Receiving",
+            direction = "Receiving from ${offer.senderName}",
+            state = state,
+            notice = when {
+                !link.supported -> "Connecting needs Android 10 or newer."
+                !link.granted -> "Permission is needed to connect."
+                else -> null
+            },
+            onBack = onBack,
+            onRetry = link.retry,
+            onClose = {
+                ConnectionService.stop()
+                accepted = false
+                scanned = null
+            },
+        )
+        return
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        TopBar("Receive Files", onBack)
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             Spacer(Modifier.height(16.dp))
-            val destination = folder
-            if (accepted && destination != null) {
-                ConnectionStatus(
-                    ConnectionRequest(offer, host = false, folder = Uri.parse(destination))
+            if (offer != null) {
+                val total = offer.totalBytes?.let { Formatter.formatFileSize(context, it) }
+                Text("Sender: ${offer.senderName}")
+                Text("Files: ${offer.fileCount}")
+                Text("Total size: ${total ?: "Unknown"}")
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    "Pick or create a subfolder. Android does not allow the Download folder itself.",
+                    color = palette.muted,
+                )
+            } else if (scanned != null) {
+                Text(
+                    "This is not a valid QRStream code, or the app versions differ.",
+                    color = MaterialTheme.colorScheme.error,
                 )
             } else {
-                Text("Pick or create a subfolder. Android does not allow the Download folder itself.")
-                Button(onClick = { folderPicker.launch(null) }, modifier = Modifier.fillMaxWidth()) {
-                    ButtonLabel(R.drawable.ic_folder, "Accept and choose folder")
-                }
+                Text("Scan the QR code shown on the sender's phone.", color = palette.muted)
             }
-        } else if (scanned != null) {
-            Text(
-                "This is not a valid QRStream code, or the app versions differ.",
-                color = MaterialTheme.colorScheme.error,
+            if (cameraDenied) {
+                Text(
+                    "Allow camera access in Android settings to scan.",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+        if (offer != null) {
+            if (askBackground != null) {
+                ActionButton(R.drawable.ic_settings, "Allow background activity", askBackground)
+                Spacer(Modifier.height(12.dp))
+            }
+            ActionButton(
+                R.drawable.ic_folder,
+                "Accept and choose folder",
+                onClick = { folderPicker.launch(null) },
+                fill = palette.blue,
+                content = Color.White,
             )
-        } else {
-            Text("Scan the QR code shown on the sender's phone.")
+            Spacer(Modifier.height(12.dp))
         }
-        if (cameraDenied) {
-            Text(
-                "Allow camera access in Android settings to scan.",
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        Spacer(Modifier.height(16.dp))
-        if (running) {
-            OutlinedButton(
-                onClick = {
-                    ConnectionService.stop()
-                    accepted = false
-                    scanned = null
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) { ButtonLabel(R.drawable.ic_close, "Stop") }
-        } else {
-            Button(
-                onClick = {
-                    scanner.launch(
-                        ScanOptions()
-                            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            .setPrompt("Scan the sender's QR code")
-                            .setBeepEnabled(false)
-                            .setOrientationLocked(false)
-                    )
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) { ButtonLabel(R.drawable.ic_qr, "Scan QR") }
-        }
+        ActionButton(
+            R.drawable.ic_scan,
+            "Scan QR",
+            onClick = {
+                scanner.launch(
+                    ScanOptions()
+                        .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                        .setPrompt("Scan the sender's QR code")
+                        .setBeepEnabled(false)
+                        .setOrientationLocked(false)
+                )
+            },
+            fill = if (offer == null) palette.blue else palette.background,
+            content = if (offer == null) Color.White else palette.text,
+            border = if (offer == null) null else palette.outline,
+        )
     }
 }

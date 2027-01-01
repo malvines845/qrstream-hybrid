@@ -18,6 +18,7 @@ import com.qrstream.hybrid.MainActivity
 import com.qrstream.hybrid.R
 import com.qrstream.hybrid.pairing.PairingPayload
 import com.qrstream.hybrid.transfer.SelectedFile
+import com.qrstream.hybrid.transfer.TransferProgress
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -40,11 +41,20 @@ private const val ACTION_STOP = "com.qrstream.hybrid.STOP"
 /** Safety net so a forgotten session cannot keep the CPU awake all day. */
 private const val WAKE_LOCK_LIMIT_MS = 60 * 60 * 1000L
 
+enum class Phase { PREPARING, WAITING, CONNECTING, TRANSFERRING, DONE, FAILED, STOPPED }
+
 data class ConnectionState(
     val status: String = "Preparing…",
     /** True when this session is over and Retry would not help. */
     val finished: Boolean = false,
+    val phase: Phase = Phase.PREPARING,
+    val peerName: String? = null,
+    val progress: TransferProgress? = null,
+    /** SystemClock.elapsedRealtime at which an unused sender gives up, or null. */
+    val idleDeadline: Long? = null,
 )
+
+typealias StateUpdate = ((ConnectionState) -> ConnectionState) -> Unit
 
 data class ConnectionRequest(
     val session: PairingPayload,
@@ -124,23 +134,35 @@ class ConnectionService : Service() {
             try {
                 withContext(NonCancellable) { previous?.join() }
                 ensureActive()
-                val summary = WifiDirect(applicationContext).connect(request) { text ->
+                val summary = WifiDirect(applicationContext).connect(request) { change ->
                     // Also called from I/O threads: a stopped attempt must not change the state.
-                    _state.update { old -> if (self.isActive) ConnectionState(text) else old }
+                    _state.update { old -> if (self.isActive) change(old) else old }
                 }
                 ensureActive()
-                _state.value = ConnectionState(summary, finished = true)
+                _state.update {
+                    it.copy(status = summary, finished = true, phase = Phase.DONE, idleDeadline = null)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: SenderGoneException) {
                 ensureActive()
-                _state.value = ConnectionState(
-                    "Sender disconnected. Scan the QR code now on the sender's phone.",
-                    finished = true,
-                )
+                _state.update {
+                    it.copy(
+                        status = "Sender disconnected. Scan the QR code now on the sender's phone.",
+                        finished = true,
+                        phase = Phase.FAILED,
+                        idleDeadline = null,
+                    )
+                }
             } catch (e: Exception) {
                 ensureActive()
-                _state.value = ConnectionState("Failed: ${e.message}. Press Retry.")
+                _state.update {
+                    it.copy(
+                        status = "Failed: ${e.message}. Press Retry.",
+                        phase = Phase.FAILED,
+                        idleDeadline = null,
+                    )
+                }
             } finally {
                 // A newer attempt keeps the service; otherwise this one ends it.
                 if (job === self) stopSelf(lastStartId)
@@ -219,7 +241,7 @@ class ConnectionService : Service() {
             _openSession.value = null
             target = null
             job?.cancel()
-            _state.value = ConnectionState("Stopped.", finished = true)
+            _state.value = ConnectionState("Stopped.", finished = true, phase = Phase.STOPPED)
         }
 
         private fun launchService(context: Context, request: ConnectionRequest) {
@@ -228,7 +250,7 @@ class ConnectionService : Service() {
             try {
                 context.startForegroundService(Intent(context, ConnectionService::class.java))
             } catch (e: IllegalStateException) {
-                _state.value = ConnectionState("Failed: ${e.message}. Press Retry.")
+                _state.value = ConnectionState("Failed: ${e.message}. Press Retry.", phase = Phase.FAILED)
             }
         }
     }

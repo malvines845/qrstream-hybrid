@@ -1,5 +1,6 @@
 package com.qrstream.hybrid.connection
 
+import android.os.Build
 import com.qrstream.hybrid.pairing.PairingPayload
 import java.io.Closeable
 import java.io.DataInputStream
@@ -54,7 +55,7 @@ suspend fun ServerSocket.listen(): Unit = withContext(Dispatchers.IO) {
 }
 
 /** A connection that proved it scanned the QR, for heartbeats or for file data. */
-class Client(val socket: Socket, val isData: Boolean)
+class Client(val socket: Socket, val isData: Boolean, val name: String)
 
 /** Waits up to one second for a verified client. */
 suspend fun acceptReceiver(server: ServerSocket, session: PairingPayload): Client? {
@@ -88,11 +89,14 @@ private fun verify(socket: Socket, session: PairingPayload): Client? {
     if (input.readInt() != MAGIC) return null
     val proof = input.readUTF().toByteArray()
     val kind = input.read()
+    // Shown on screen only, so it is trimmed and stripped of control characters.
+    val name = input.readUTF().filter { !it.isISOControl() }.toString().take(40)
+        .ifBlank { "Receiver" }
     val expected = (session.sessionId + session.token).toByteArray()
     val valid = MessageDigest.isEqual(proof, expected) &&
         (kind == CHANNEL_CONTROL || kind == CHANNEL_DATA)
     socket.getOutputStream().write(if (valid) 1 else 0)
-    return if (valid) Client(socket, kind == CHANNEL_DATA) else null
+    return if (valid) Client(socket, kind == CHANNEL_DATA, name) else null
 }
 
 /** Returns the open socket once the sender has accepted the pairing. */
@@ -109,6 +113,7 @@ suspend fun joinHandshake(host: InetAddress, session: PairingPayload, kind: Int)
                 output.writeInt(MAGIC)
                 output.writeUTF(session.sessionId + session.token)
                 output.writeByte(kind)
+                output.writeUTF(Build.MODEL.take(40))
                 output.flush()
                 when (socket.getInputStream().read()) {
                     1 -> Unit
